@@ -1,0 +1,13 @@
+# Runs with no external service and no API key. SQLite is bundled with Python;
+# the LLM is optional.
+
+sqlglot>=25.0          # SQL parsing — the validator is built on the AST, not regex
+fastapi>=0.115
+uvicorn[standard]>=0.32
+pydantic>=2.9
+requests>=2.32
+pyyaml>=6.0
+python-box>=7.2
+
+pytest>=8.0
+httpx>=0.27

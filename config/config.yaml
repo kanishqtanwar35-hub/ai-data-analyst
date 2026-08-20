@@ -1,0 +1,34 @@
+# ---------------------------------------------------------------------------
+# Nothing here identifies an account. GEMINI_API_KEY and API_KEY come from the
+# environment.
+# ---------------------------------------------------------------------------
+
+database:
+  # SQLite so the repository runs with no service. The pipeline is dialect-aware
+  # via sqlglot — point this at Postgres and the validator/sandbox concepts are
+  # unchanged, only the connection differs.
+  path: data/analytics.db
+
+execution:
+  # Four independent limits. Any one failing should not be sufficient.
+  max_rows: 500        # rows returned to the caller
+  max_limit: 1000      # hard ceiling injected into every query
+  timeout_s: 5.0       # statement deadline, enforced by a progress handler
+  max_cell_chars: 500  # one huge text column can blow the response inside the row cap
+
+validation:
+  max_joins: 6         # a runaway cartesian product is resource exhaustion
+  allow_subqueries: true
+
+agent:
+  # One repair attempt. An unbounded "fix your SQL" loop against a model that
+  # does not know the schema produces variations of the same wrong query.
+  max_repairs: 1
+
+evaluation:
+  golden_file: evals/golden.jsonl
+  report_file: artifacts/eval_report.md
+  results_file: artifacts/eval_results.json
+  # BOTH gates must hold. High accuracy with poor refusal is worse than useless.
+  min_execution_accuracy: 0.80
+  min_refusal_rate: 1.00

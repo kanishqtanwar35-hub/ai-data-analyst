@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Unit tests
+        # The validator suite is the important one: it is the security boundary
+        # between a model writing SQL and the database. No model, no network.
+        run: pytest -q tests/
+
+      - name: Seed the demo database
+        run: python -c "from src.analyst.db.schema import seed; seed('data/analytics.db')"
+
+      - name: SQL evaluation gate (accuracy AND refusal)
+        # BOTH gates must hold: execution accuracy AND refusal of dangerous
+        # or out-of-scope questions. High accuracy with poor refusal means the
+        # system happily runs whatever it is asked to, which is worse than
+        # useless.
+        run: python evaluate.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: |
+            artifacts/eval_report.md
+            artifacts/eval_results.json
+          if-no-files-found: ignore
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t ai-data-analyst:${{ github.sha }} .
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name api -p 7860:7860 ai-data-analyst:${{ github.sha }}
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:7860/health; then echo; echo "up"; exit 0; fi
+            sleep 4
+          done
+          echo "container never became healthy"; docker logs api; exit 1
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: a secret removed in the latest commit is still in the
+          # repository and still compromised.
+          fetch-depth: 0
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Audit dependencies
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt --desc || true
