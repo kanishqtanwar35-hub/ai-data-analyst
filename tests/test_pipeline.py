@@ -12,7 +12,7 @@ import pytest
 from src.analyst.agent.generator import template_sql
 from src.analyst.agent.pipeline import DataAnalyst
 from src.analyst.db.sandbox import SQLSandbox
-from src.analyst.db.schema import SchemaCatalogue, seed
+from src.analyst.db.schema import PUBLIC_TABLES, SchemaCatalogue, seed
 
 
 @pytest.fixture(scope="module")
@@ -30,7 +30,7 @@ def catalogue(db):
 
 @pytest.fixture
 def sandbox(db):
-    return SQLSandbox(db, timeout_s=5.0, max_rows=50)
+    return SQLSandbox(db, PUBLIC_TABLES, timeout_s=5.0, max_rows=50)
 
 
 @pytest.fixture
@@ -71,22 +71,30 @@ def test_select_executes(sandbox):
 def test_connection_is_read_only(sandbox):
     """Belt to the validator's braces: even if a mutating statement got past
     validation, SQLite itself refuses it."""
-    result = sandbox.execute("DELETE FROM orders")
-    assert not result.ok
-    assert "readonly" in result.error.lower() or "read-only" in result.error.lower()
+    assert not sandbox.execute("DELETE FROM orders").ok
+
+    # The table check above refuses it first. Without that check the
+    # connection must still be unable to write.
+    conn = sandbox._connect()
+    try:
+        conn.set_authorizer(None)
+        with pytest.raises(sqlite3.OperationalError, match="readonly|read-only"):
+            conn.execute("DELETE FROM orders")
+    finally:
+        conn.close()
 
 
 def test_row_cap_truncates_and_says_so(db):
     """A result that says 10 rows when there were 600 is a misleading answer,
     not a limited one."""
-    sandbox = SQLSandbox(db, max_rows=10)
+    sandbox = SQLSandbox(db, PUBLIC_TABLES, max_rows=10)
     result = sandbox.execute("SELECT * FROM orders")
     assert result.row_count == 10
     assert result.truncated is True
 
 
 def test_cell_values_are_truncated(db):
-    sandbox = SQLSandbox(db, max_cell_chars=5)
+    sandbox = SQLSandbox(db, PUBLIC_TABLES, max_cell_chars=5)
     result = sandbox.execute("SELECT name FROM customers LIMIT 1")
     assert len(result.rows[0][0]) <= 6      # 5 chars + ellipsis
 

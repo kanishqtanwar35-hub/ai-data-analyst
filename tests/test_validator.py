@@ -192,6 +192,13 @@ def test_oversized_limit_is_tightened():
     assert "999999" not in sql
 
 
+def test_limit_inside_a_subquery_does_not_count(v):
+    """The inner LIMIT says nothing about how many rows come back."""
+    inner = "SELECT a.* FROM orders a, orders b, (SELECT 1 FROM orders LIMIT 1) c"
+    assert v.validate(inner).has_limit is False
+    assert v.enforce_limit(inner).upper().endswith("LIMIT 1000")
+
+
 def test_missing_limit_is_not_fatal(v):
     """A missing LIMIT is a model omission, not an attack — add it, do not
     reject the query."""

@@ -25,6 +25,8 @@ from typing import List, Optional, Set
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from src.analyst.logger import logger
 
@@ -99,6 +101,28 @@ class SQLValidator:
     def _statements(self, sql: str):
         return [s for s in sqlglot.parse(sql, read=self.dialect) if s is not None]
 
+    def _real_tables(self, tree: exp.Expression) -> List[exp.Table]:
+        """Every table reference that is not the name of a CTE *at that spot*.
+
+        A CTE name only means the CTE inside the query that declares it. In
+
+            SELECT * FROM secrets, (WITH secrets AS (SELECT 1) SELECT * FROM secrets) x
+
+        the first `secrets` is the real table and the last one is the CTE.
+        Collecting all CTE names into one set treats both as harmless and lets
+        the real table through. So each reference is resolved in its own scope,
+        and anything not proven to be a CTE counts as a real table.
+        """
+        tree = normalize_identifiers(tree.copy(), dialect=self.dialect)
+        ctes = set()
+        for scope in traverse_scope(tree):
+            for table in scope.tables:
+                source = scope.sources.get(table.alias_or_name)
+                # `main.secrets` is always the real table, whatever the CTE is called.
+                if isinstance(source, Scope) and not table.db:
+                    ctes.add(id(table))
+        return [t for t in tree.find_all(exp.Table) if id(t) not in ctes]
+
     # -- the check -----------------------------------------------------------
 
     def validate(self, raw_sql: str) -> ValidationResult:
@@ -155,31 +179,34 @@ class SQLValidator:
         # 6. Table allowlist. Anything not in the published schema is refused,
         #    which also blocks system catalogues by construction.
         #
-        #    CTE aliases must be collected first and treated as valid targets:
-        #    `WITH spend AS (...) SELECT * FROM spend` references `spend`,
-        #    which is not a real table. Missing this rejects most genuine
-        #    analytical SQL — CTEs are how analysts write anything non-trivial.
-        #    A CTE cannot be used to reach a forbidden table, because the CTE's
-        #    own body is validated by the same walk.
-        cte_names = {
-            (cte.alias or "").lower()
-            for cte in tree.find_all(exp.CTE)
-            if cte.alias
-        }
-        known = self.allowed_tables | cte_names
+        #    CTE references are not real tables and are left out:
+        #    `WITH spend AS (...) SELECT * FROM spend` is how analysts write
+        #    anything non-trivial. Which references those are is decided per
+        #    scope, see `_real_tables`.
+        try:
+            references = self._real_tables(tree)
+        except Exception as e:
+            return ValidationResult(False, sql=sql,
+                                    reasons=[f"tables could not be resolved: {e}"])
 
         tables: List[str] = []
-        for table in tree.find_all(exp.Table):
-            name = (table.name or "").lower()
-            schema = (table.db or "").lower()
+        for table in references:
+            name = table.name
+            schema = table.db.lower()
             if not name:
+                # `pragma_table_info('secrets')` lists the columns of any table.
+                reasons.append("functions cannot be used as tables")
                 continue
             tables.append(name)
             if schema and schema in FORBIDDEN_SCHEMAS:
                 reasons.append(f"system schema {schema} is not readable")
-            if name in FORBIDDEN_SCHEMAS:
+            elif schema or table.catalog:
+                # The allowlist holds plain names. `private.customers` is not
+                # the `customers` that was published.
+                reasons.append(f"table {name!r} must be written without a schema prefix")
+            if name.lower() in FORBIDDEN_SCHEMAS:
                 reasons.append(f"system table {name} is not readable")
-            elif name not in known:
+            elif name not in self.allowed_tables:
                 reasons.append(f"unknown table {name!r}")
 
         if not tables:
@@ -197,8 +224,7 @@ class SQLValidator:
 
         # 8. LIMIT. Not fatal — it is added rather than rejected, because a
         #    missing LIMIT is a model omission, not an attack.
-        limit = tree.find(exp.Limit)
-        has_limit = limit is not None
+        has_limit = tree.args.get("limit") is not None
 
         if reasons:
             logger.warning("rejected SQL: %s", "; ".join(reasons))
@@ -221,7 +247,9 @@ class SQLValidator:
         except Exception:
             return sql
 
-        existing = tree.find(exp.Limit)
+        # Only the outermost LIMIT bounds the result. One inside a subquery
+        # says nothing about how many rows come back.
+        existing = tree.args.get("limit")
         if existing is not None:
             try:
                 current = int(existing.expression.name)

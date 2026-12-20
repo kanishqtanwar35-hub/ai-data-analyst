@@ -87,7 +87,8 @@ class DataAnalyst:
             dialect="sqlite",
             max_limit=max_limit,
         )
-        self.sandbox = SQLSandbox(db_path, timeout_s=timeout_s, max_rows=max_rows)
+        self.sandbox = SQLSandbox(db_path, catalogue.table_names(),
+                                  timeout_s=timeout_s, max_rows=max_rows)
         self.generate_sql = generate_sql
 
     # -- verification --------------------------------------------------------

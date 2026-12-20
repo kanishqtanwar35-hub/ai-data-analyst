@@ -5,14 +5,16 @@ allowed to *consume*. They are separate concerns and both are necessary: a
 perfectly legitimate `SELECT` over a cross join is not a security problem and
 will still take the database down.
 
-Four independent limits, each of which would be a real incident on its own:
+Five independent limits, each of which would be a real incident on its own:
 
   1. **Read-only connection.** Belt to the validator's braces. Even if a
      mutating statement got past validation, the connection cannot write.
-  2. **Statement timeout.** A query that runs for an hour is an outage whether
+  2. **Table access, checked by SQLite.** The database itself refuses to read a
+     table that was not published, whatever the validator thought of the SQL.
+  3. **Statement timeout.** A query that runs for an hour is an outage whether
      or not anyone meant it.
-  3. **Row cap.** Fetching 40 million rows into a web process is an OOM.
-  4. **Cell truncation.** One enormous text column can blow the response size
+  4. **Row cap.** Fetching 40 million rows into a web process is an OOM.
+  5. **Cell truncation.** One enormous text column can blow the response size
      even inside the row cap.
 
 Defence in depth is the point: any single one of these failing should not be
@@ -22,7 +24,7 @@ sufficient.
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from src.analyst.logger import logger
 
@@ -39,9 +41,10 @@ class QueryResult:
 
 
 class SQLSandbox:
-    def __init__(self, db_path: str, timeout_s: float = 5.0,
+    def __init__(self, db_path: str, allowed_tables: Set[str], timeout_s: float = 5.0,
                  max_rows: int = 500, max_cell_chars: int = 500):
         self.db_path = db_path
+        self.allowed_tables = {t.lower() for t in allowed_tables}
         self.timeout_s = timeout_s
         self.max_rows = max_rows
         self.max_cell_chars = max_cell_chars
@@ -61,7 +64,35 @@ class SQLSandbox:
             return 1 if time.monotonic() > deadline else 0
 
         conn.set_progress_handler(_interrupt, 10_000)
+        self._restrict_to_allowed_tables(conn)
         return conn
+
+    def _restrict_to_allowed_tables(self, conn: sqlite3.Connection) -> None:
+        """Let SQLite itself refuse every table that was not published.
+
+        SQLite calls the authorizer while it compiles a statement, after it has
+        worked out which table every name really means. So this does not depend
+        on our own reading of the SQL being right.
+        """
+        existing = {row[0].lower() for row in
+                    conn.execute("SELECT name FROM sqlite_master")}
+
+        def _authorize(action, table, column, _database, _source) -> int:
+            if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+                          sqlite3.SQLITE_RECURSIVE):
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_READ:
+                name = table.lower()
+                if name in self.allowed_tables:
+                    return sqlite3.SQLITE_OK
+                # `SELECT COUNT(*) FROM x` reports x with an empty column, also
+                # when x is a CTE. A name that exists nowhere is a CTE.
+                if (not column and name not in existing
+                        and not name.startswith(("sqlite_", "pragma_"))):
+                    return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(_authorize)
 
     def _truncate(self, value: Any) -> Any:
         if isinstance(value, str) and len(value) > self.max_cell_chars:

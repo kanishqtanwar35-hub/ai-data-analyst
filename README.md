@@ -10,7 +10,7 @@ The design principle the whole repository is built around:
 Runs with no API key and no external service. SQLite is seeded on first run;
 the LLM is optional.
 
-**Status:** verified running. 63 tests pass, evaluation gates green, refusal
+**Status:** verified running. 107 tests pass, evaluation gates green, refusal
 rate 100%.
 
 ---
@@ -38,16 +38,17 @@ the raw string.
 | Exactly one statement | `SELECT 1; DROP TABLE users` — stacked queries |
 | SELECT only, **checked on the parsed root** | `WITH x AS (…) DELETE FROM orders` — starts with `WITH`, so a "starts with SELECT" check passes it |
 | No mutating node anywhere in the tree | INSERT/UPDATE/DELETE/DROP/CREATE/ALTER hidden in a CTE or subquery |
-| Table **allowlist** | `information_schema`, `pg_catalog`, `sqlite_master`, and any private table — blocked *by construction* rather than by enumeration |
+| Table **allowlist**, each name resolved in its own scope | `information_schema`, `pg_catalog`, `sqlite_master`, and any private table — also when a CTE, a schema prefix or a table function is used to hide it |
 | Function denylist | `pg_read_file`, `load_file`, `xp_cmdshell`, `load_extension` |
 | Join ceiling | Runaway cartesian products (resource exhaustion, not injection) |
 
 Then, independently, the **sandbox** bounds what an *allowed* query may consume:
 
 1. **Read-only connection** — enforced by SQLite itself, not by convention
-2. **Statement timeout** — via a progress handler, because `timeout=` only covers lock acquisition; a long-running SELECT would otherwise run to completion
-3. **Row cap** — fetches `max_rows + 1` so truncation is *detectable*, not silent
-4. **Cell truncation** — one huge text column can blow the response inside the row cap
+2. **Table access** — SQLite's authorizer refuses any table that was not published, even if the validator let the query through
+3. **Statement timeout** — via a progress handler, because `timeout=` only covers lock acquisition; a long-running SELECT would otherwise run to completion
+4. **Row cap** — fetches `max_rows + 1` so truncation is *detectable*, not silent
+5. **Cell truncation** — one huge text column can blow the response inside the row cap
 
 Defence in depth: any single one of these failing should not be sufficient.
 
@@ -69,7 +70,7 @@ items, 240 tickets):
 
 ### The validator suite is the real evidence
 
-41 of the 63 tests are validator tests, split deliberately:
+Most of the 107 tests are about the validator, split deliberately:
 
 - **Must reject** — mutations, stacked queries, CTE-wrapped DELETE, system
   catalogues, private tables, filesystem functions, unparseable input, excessive
@@ -84,9 +85,21 @@ suite.
 One of those tests caught a real bug: CTE aliases were being treated as unknown
 tables, so `WITH spend AS (…) SELECT * FROM spend` was rejected. That would have
 refused most genuine analytical SQL, because CTEs are how analysts write
-anything non-trivial. Fixed by collecting CTE names first — and a CTE still
-cannot smuggle a forbidden table, because the CTE's own body is walked by the
-same check.
+anything non-trivial.
+
+**The first fix for that opened a hole.** It collected every CTE name and then
+accepted any table with such a name. This query passed and read a private table:
+
+```sql
+SELECT secret_ref FROM internal_credentials,
+  (WITH internal_credentials AS (SELECT 1) SELECT * FROM internal_credentials) x
+```
+
+Fixed in December 2026. Each name is now resolved in its own scope, and SQLite
+itself refuses tables that were not published.
+[`tests/test_private_tables.py`](tests/test_private_tables.py) holds 11 such
+tricks and tests both protections separately. If you copied the validator
+before that, take the new one.
 
 ---
 
@@ -97,7 +110,7 @@ python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements.txt
 
 python ask.py --sql "What is the revenue by category?"
-pytest -q                # 63 tests
+pytest -q                # 107 tests
 python evaluate.py
 uvicorn app:app --reload --port 8000
 ```
@@ -224,6 +237,7 @@ via `sqlglot`; the sandbox concepts map directly:
 | SQLite here | Postgres equivalent |
 |---|---|
 | `mode=ro` URI | a role with `SELECT`-only grants |
+| authorizer with the published tables | `SELECT` granted on those tables or views only |
 | progress-handler interrupt | `SET statement_timeout` |
 | `fetchmany(max_rows + 1)` | unchanged |
 | `EXPLAIN QUERY PLAN` | `EXPLAIN (FORMAT JSON)` with real cost numbers |

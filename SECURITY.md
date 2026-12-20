@@ -7,7 +7,7 @@ follows from it.
 Controls live in [`src/analyst/sql/validator.py`](src/analyst/sql/validator.py)
 (the boundary), [`src/analyst/db/sandbox.py`](src/analyst/db/sandbox.py)
 (resource limits), and [`src/analyst/security.py`](src/analyst/security.py)
-(request handling). 41 of the 63 tests exercise the validator.
+(request handling). Most of the 107 tests exercise the validator.
 
 ---
 
@@ -41,7 +41,7 @@ Every check runs on the **parsed AST**, never on the raw string.
 | 2 | Exactly one statement | `SELECT 1; DROP TABLE users` — the oldest trick there is |
 | 3 | SELECT only, checked on the **parsed root** | `WITH x AS (…) DELETE FROM orders` starts with `WITH`, so a "starts with SELECT" check waves it through |
 | 4 | No mutating node **anywhere in the tree** | INSERT/UPDATE/DELETE/DROP hidden inside a CTE or subquery |
-| 5 | Table allowlist | `information_schema`, `pg_catalog`, `sqlite_master`, private tables — blocked *by construction*, not by enumeration |
+| 5 | Table allowlist, resolved per scope | `information_schema`, `pg_catalog`, `sqlite_master`, private tables — blocked *by construction*, not by enumeration. Schema prefixes and table functions are refused too |
 | 6 | Function denylist | `pg_read_file`, `load_file`, `xp_cmdshell`, `load_extension`, `dblink` |
 | 7 | Join ceiling | Runaway cartesian product — resource exhaustion, not injection |
 | 8 | LIMIT injected | Unbounded result sets |
@@ -65,9 +65,37 @@ The suite caught one: CTE aliases were treated as unknown tables, so
 most genuine analytical SQL, because CTEs are how analysts write anything
 non-trivial.
 
-Fixed by collecting CTE names before the table check. A CTE still cannot
-smuggle a forbidden table — the CTE's own body is walked by the same pass, and
-there is a test asserting exactly that.
+### And the fix for it opened a hole
+
+The first fix collected all CTE names in the statement and accepted any table
+with one of those names. But a CTE name only means the CTE *inside the query
+that declares it*:
+
+```sql
+SELECT secret_ref FROM internal_credentials,
+  (WITH internal_credentials AS (SELECT 1) SELECT * FROM internal_credentials) x
+```
+
+The first `internal_credentials` is the real table. This passed the validator,
+and nothing behind it checked table access, so the private rows came back. The
+same table could be reached with a `main.` prefix, and
+`pragma_table_info('internal_credentials')` listed its columns, because
+functions used as tables have no name and were skipped.
+
+Fixed in December 2026, in two independent places:
+
+1. **Validator.** Every table reference is resolved in its own scope. Whatever
+   is not proven to be a CTE counts as a real table and must be on the
+   allowlist.
+2. **Sandbox.** SQLite's authorizer refuses tables that were not published. It
+   runs after SQLite has worked out what each name means, so it does not depend
+   on the validator reading the SQL correctly.
+
+[`tests/test_private_tables.py`](tests/test_private_tables.py) proves that each
+trick works without protection, then tests both protections separately.
+
+The lesson: "any single one of these failing should not be sufficient" was
+written here before it was true for table access.
 
 > A validator that rejects everything is secure and useless. Both halves of the
 > suite — must-reject and must-accept — are load-bearing.
@@ -82,6 +110,7 @@ take the database down.
 | Limit | Default | The subtlety |
 |---|---|---|
 | Read-only connection | always | Enforced by SQLite via `mode=ro`, not by convention. Belt to the validator's braces |
+| Table access | published tables only | SQLite's authorizer. It sees the resolved table, not the name as written |
 | Statement timeout | 5 s | Via a **progress handler**. `sqlite3.connect(timeout=)` only covers lock acquisition — a long-running SELECT would run to completion regardless |
 | Row cap | 500 | Fetches `max_rows + 1` so truncation is **detectable**. A result claiming 500 rows when there were 90,000 is misleading, not limited |
 | Cell truncation | 500 chars | One huge text column blows the response even inside the row cap |
@@ -139,7 +168,7 @@ is still in the repository), and `pip-audit` runs advisorially.
 2. Allowlist tables; do not denylist system catalogues.
 3. Check the statement type on the **parsed root**, not the leading keyword.
 4. Reject stacked statements outright.
-5. Use a genuinely read-only connection as well as validation.
+5. Use a genuinely read-only connection **that can only see the published tables**, as well as validation.
 6. Set a statement timeout that covers execution, not just lock waits.
 7. Inject a LIMIT rather than trusting the model to include one.
 8. Test that legitimate queries are **accepted** — including CTEs.
